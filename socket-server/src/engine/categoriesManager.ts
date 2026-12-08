@@ -2,13 +2,14 @@ import { Server } from 'socket.io';
 import { prisma } from '../db/prisma';
 import { pickCategories, matchAnswer, BibleCategory, BIBLE_CATEGORIES, TEST_CATEGORIES, TEST_CATEGORY_IDS } from '../games/bibleCategories';
 import { persistScore, finalizeSession } from './scoreEngine';
+import { PracticeFields, StartOptions } from '../types';
 
 const MAX_STRIKES = 3;
 const TURN_SECONDS = 25;
 const ROUNDS = 6;              // 3 per half
 const HALF_TIME_SECONDS = 30;  // auto-resume break between halves
 
-interface ActiveCategorySession {
+interface ActiveCategorySession extends PracticeFields {
   sessionId: string;
   teamAId: string;
   teamBId: string;
@@ -104,13 +105,20 @@ async function advanceRound(io: Server, s: ActiveCategorySession) {
     teamBScore: s.teamBScore,
   });
 
-  await persistScore(s.sessionId, s.teamAScore, s.teamBScore);
+  if (!s.practice) await persistScore(s.sessionId, s.teamAScore, s.teamBScore);
 
   const nextRound = s.currentRound + 1;
 
   if (nextRound >= s.totalRounds) {
     // Game over
     if (s.halfTimeTimer) { clearTimeout(s.halfTimeTimer); s.halfTimeTimer = null; }
+
+    // Practice never produces a result — hand back to the room to start the real game
+    if (s.practice) {
+      activeCategorySessions.delete(s.sessionId);
+      s.onPracticeEnd?.();
+      return;
+    }
     const winnerId = s.teamAScore > s.teamBScore ? s.teamAId
       : s.teamBScore > s.teamAScore ? s.teamBId : null;
 
@@ -194,7 +202,7 @@ async function handleTimeout(io: Server, s: ActiveCategorySession) {
 
 // ── Public API ────────────────────────────────────────────────────
 
-export async function startCategoriesGame(io: Server, sessionId: string) {
+export async function startCategoriesGame(io: Server, sessionId: string, opts: StartOptions = {}) {
   const dbSession = await prisma.gameSession.findUnique({
     where: { id: sessionId },
     select: { teamAId: true, teamBId: true, poolAssignment: true },
@@ -203,7 +211,11 @@ export async function startCategoriesGame(io: Server, sessionId: string) {
 
   const assignment = dbSession.poolAssignment as { categoryIds?: string[], testMode?: boolean } | null;
   const testMode = assignment?.testMode === true;
-  const categories = testMode
+  const practice = opts.practice === true;
+  // Practice: one round on a sample category (never in tournament pools)
+  const categories = practice
+    ? [TEST_CATEGORIES[Math.floor(Math.random() * TEST_CATEGORIES.length)]]
+    : testMode
     ? TEST_CATEGORIES.slice(0, ROUNDS)
     : (assignment?.categoryIds
         ? BIBLE_CATEGORIES.filter(c => assignment.categoryIds!.includes(c.id)).slice(0, ROUNDS)
@@ -235,14 +247,19 @@ export async function startCategoriesGame(io: Server, sessionId: string) {
     halfTimeTimer: null,
     timeLeft: TURN_SECONDS,
     currentHalf: 1,
+    practice,
+    onPracticeEnd: opts.onPracticeEnd,
   };
 
   activeCategorySessions.set(sessionId, session);
 
-  await prisma.gameSession.update({
-    where: { id: sessionId },
-    data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
-  });
+  // Practice leaves the database alone — the game only "starts" with the real round
+  if (!practice) {
+    await prisma.gameSession.update({
+      where: { id: sessionId },
+      data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
+    });
+  }
 
   io.to(sessionId).emit('game:started', {
     sessionId,
@@ -254,6 +271,7 @@ export async function startCategoriesGame(io: Server, sessionId: string) {
     currentTurnTeamId: session.currentTurnTeamId,
     timeLeft: TURN_SECONDS,
     status: 'IN_PROGRESS',
+    practice,
     categories: buildClientState(session),
   });
 

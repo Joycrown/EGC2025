@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { Socket } from 'socket.io-client';
-import { getSocket } from '@/lib/socket/client';
+import { getSocket, reconnectNow } from '@/lib/socket/client';
 
 export interface HangmanClientState {
   maskedWord: string;
@@ -119,6 +119,9 @@ export interface GameState {
   currentTurnTeamId: string;
   timeLeft: number;
   status: string;
+  currentHalf?: number;
+  // True during the warm-up round before the real game (scores don't count)
+  practice?: boolean;
   hangman?: HangmanClientState;
   scramble?: ScrambleClientState;
   chain?: ChainClientState;
@@ -190,6 +193,11 @@ export interface GameRoomState {
   error: string | null;
   // Mic readiness tracking (pre-game lobby)
   micReadyUserIds: string[];
+  // Goes up every time the server confirms we joined the room (first join and
+  // every reconnect), so the page can re-send anything the server needs again.
+  roomJoins: number;
+  // Seconds until the main game starts after the practice round (null = no countdown)
+  mainStartsIn: number | null;
 }
 
 const defaultState: GameRoomState = {
@@ -217,6 +225,8 @@ const defaultState: GameRoomState = {
   gameEnded: null,
   error: null,
   micReadyUserIds: [],
+  roomJoins: 0,
+  mainStartsIn: null,
 };
 
 export function useGameSocket(sessionId: string, token: string) {
@@ -246,10 +256,33 @@ export function useGameSocket(sessionId: string, token: string) {
     }
 
     socket.on('disconnect', () => update({ isConnected: false }));
-    socket.on('connect_error', (err) => update({ error: err.message, isConnected: false }));
+    socket.on('connect_error', (err) => {
+      // socket.active = the client is still retrying (a network blip), so the
+      // "connecting" banner is enough. Otherwise the server refused the
+      // connection (e.g. expired login) and retrying won't help.
+      if (socket.active) {
+        update({ isConnected: false });
+        return;
+      }
+      update({
+        isConnected: false,
+        error: /jwt expired/i.test(err.message)
+          ? 'Your login has expired. Please log in again.'
+          : `Could not connect to the game server: ${err.message}`,
+      });
+    });
+
+    // Coming back to the tab / phone: reconnect immediately rather than waiting
+    // for the next retry (background tabs throttle timers).
+    const reconnectIfNeeded = () => {
+      if (document.visibilityState === 'visible' && !socket.connected) reconnectNow();
+    };
+    document.addEventListener('visibilitychange', reconnectIfNeeded);
+    window.addEventListener('online', reconnectIfNeeded);
+    window.addEventListener('pageshow', reconnectIfNeeded);
 
     socket.on('room:joined', ({ role, teamId }: { role: 'participant' | 'spectator'; teamId: string | null }) => {
-      update({ role, myTeamId: teamId });
+      setState(prev => ({ ...prev, role, myTeamId: teamId, roomJoins: prev.roomJoins + 1 }));
     });
 
     socket.on('room:roster', ({ participants, spectatorCount }: { participants: RosterParticipant[]; spectatorCount: number }) => {
@@ -259,11 +292,21 @@ export function useGameSocket(sessionId: string, token: string) {
     socket.on('game:state', (gs: GameState) => {
       const turnTeamId = gs.currentTurnTeamId ?? gs.categories?.currentTurnTeamId ?? gs.trivia?.currentTurnTeamId;
       const timeLeft = gs.timeLeft ?? gs.categories?.timeLeft ?? gs.trivia?.timeLeft;
-      update({ gameState: gs, turnTeamId, timeLeft, categoriesRoundEnd: null });
+      setState(prev => ({
+        ...prev,
+        gameState: gs,
+        turnTeamId,
+        timeLeft,
+        categoriesRoundEnd: null,
+        // After a reconnect: drop a half-time overlay if the break ended while we were away
+        halfTime: gs.status && gs.status !== 'half_time' ? null : prev.halfTime,
+        currentHalf: gs.currentHalf ?? prev.currentHalf,
+      }));
     });
 
     socket.on('game:started', (gs: GameState) => {
       update({
+        mainStartsIn: null,
         gameState: gs,
         turnTeamId: gs.currentTurnTeamId,
         timeLeft: gs.timeLeft,
@@ -531,6 +574,25 @@ export function useGameSocket(sessionId: string, token: string) {
       update({ halfTime: null, currentHalf: 2 });
     });
 
+    // Practice round finished: clear the board (scores back to 0–0) and count down to the real game
+    socket.on('practice:ended', ({ startsIn }: { startsIn: number }) => {
+      setState(prev => ({
+        ...prev,
+        gameState: null,
+        turnTeamId: null,
+        currentHalf: 1,
+        halfTime: null,
+        categoriesRoundEnd: null,
+        triviaReveal: null,
+        mainStartsIn: startsIn,
+      }));
+    });
+
+    socket.on('game:start-failed', ({ message }: { message: string }) => {
+      update({ mainStartsIn: null, error: `The main game could not start: ${message}` });
+      setTimeout(() => update({ error: null }), 6000);
+    });
+
     socket.on('game:ended', (payload) => {
       update({ gameEnded: payload, halfTime: null });
     });
@@ -541,6 +603,9 @@ export function useGameSocket(sessionId: string, token: string) {
     });
 
     return () => {
+      document.removeEventListener('visibilitychange', reconnectIfNeeded);
+      window.removeEventListener('online', reconnectIfNeeded);
+      window.removeEventListener('pageshow', reconnectIfNeeded);
       socket.emit('leave-room', sessionId);
       [
         'connect', 'disconnect', 'connect_error',
@@ -553,7 +618,7 @@ export function useGameSocket(sessionId: string, token: string) {
         'categories:strike', 'categories:round-end', 'categories:invalid',
         'trivia:question', 'trivia:buzz-locked', 'trivia:pass', 'trivia:correct', 'trivia:wrong', 'trivia:reveal',
         'mic:control', 'room:mic-status', 'chat:message', 'error',
-        'game:half-time', 'game:second-half',
+        'game:half-time', 'game:second-half', 'practice:ended', 'game:start-failed',
       ].forEach(ev => socket.off(ev));
     };
   }, [sessionId, token, update]);

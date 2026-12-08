@@ -45,10 +45,102 @@ import {
   startTriviaSecondHalf,
 } from '../engine/triviaManager';
 import { isAdmin } from '../middleware/auth';
+import { StartOptions } from '../types';
 
 // Tracks which participant userIds have confirmed their mic per session.
 // In-memory only — resets on server restart, which is fine (players re-join).
 const micReadyMap = new Map<string, Set<string>>();
+
+// ─── Practice round → countdown → main game ──────────────────────────────────
+// Pressing Start runs a short practice round first (once per game), then a
+// countdown, then the real game. In-memory only, like the game sessions.
+const PRACTICE_REVEAL_MS = 3000;     // let everyone see the last practice answer
+const MAIN_COUNTDOWN_SECONDS = 10;   // "Main game starts in…" countdown
+
+interface StartFlow {
+  phase: 'practice' | 'countdown';
+  countdownShown: boolean;
+  startsAt: number; // when the main game starts (countdown phase only)
+}
+const startFlows = new Map<string, StartFlow>();
+const practiceDone = new Set<string>();
+
+// Start the right engine for this game type, then hook up everyone already in
+// the room and set their mics (same steps for practice and the real game).
+async function startEngine(io: Server, sessionId: string, gameType: string | undefined, opts: StartOptions = {}): Promise<void> {
+  if (gameType === 'WORD_SCRAMBLE') {
+    await startScrambleGame(io, sessionId, opts);
+  } else if (gameType === 'WORD_CHAIN') {
+    await startChainGame(io, sessionId, opts);
+  } else if (gameType === 'BIBLE_CATEGORIES') {
+    await startCategoriesGame(io, sessionId, opts);
+  } else if (gameType === 'BIBLE_TRIVIA') {
+    await startTriviaGame(io, sessionId, opts);
+  } else {
+    await startGame(io, sessionId, opts);
+  }
+
+  // Register all online participants into the active session
+  const hangmanSession = activeSessions.get(sessionId);
+  const scrambleSession = activeScrambleSessions.get(sessionId);
+  const chainSession = activeChainSessions.get(sessionId);
+  const activeSession = hangmanSession ?? scrambleSession ?? chainSession;
+
+  if (activeSession) {
+    const socketsInRoom = await io.in(sessionId).fetchSockets();
+    for (const s of socketsInRoom) {
+      const su = s.data.user as AuthUser;
+      if (activeSession.participantTeams.has(su.id)) {
+        if (hangmanSession) registerParticipantSocket(hangmanSession, su.id, s.id);
+        else if (scrambleSession) registerScrambleParticipantSocket(scrambleSession, su.id, s.id);
+        else if (chainSession) registerChainParticipantSocket(chainSession, su.id, s.id);
+      }
+    }
+
+    if (hangmanSession) {
+      for (const [uid, sid] of Array.from(hangmanSession.participantSockets.entries())) {
+        const tid = hangmanSession.participantTeams.get(uid);
+        io.to(sid).emit('mic:control', { enabled: tid === hangmanSession.currentTurnTeamId });
+      }
+    } else if (scrambleSession) {
+      for (const [uid, sid] of Array.from(scrambleSession.participantSockets.entries())) {
+        const tid = scrambleSession.participantTeams.get(uid);
+        io.to(sid).emit('mic:control', { enabled: tid === scrambleSession.currentTurnTeamId });
+      }
+    } else if (chainSession) {
+      for (const [uid, sid] of Array.from(chainSession.participantSockets.entries())) {
+        const tid = chainSession.participantTeams.get(uid);
+        io.to(sid).emit('mic:control', { enabled: tid === chainSession.currentTurnTeamId });
+      }
+    }
+  }
+}
+
+// Practice finished: short pause, then a countdown, then the real game (scores from 0–0).
+function scheduleMainGame(io: Server, sessionId: string, gameType: string | undefined): void {
+  const flow: StartFlow = {
+    phase: 'countdown',
+    countdownShown: false,
+    startsAt: Date.now() + PRACTICE_REVEAL_MS + MAIN_COUNTDOWN_SECONDS * 1000,
+  };
+  startFlows.set(sessionId, flow);
+
+  setTimeout(() => {
+    flow.countdownShown = true;
+    io.to(sessionId).emit('practice:ended', { startsIn: MAIN_COUNTDOWN_SECONDS });
+
+    setTimeout(async () => {
+      startFlows.delete(sessionId);
+      try {
+        await startEngine(io, sessionId, gameType);
+      } catch (err) {
+        console.error('main game start after practice failed', err);
+        const message = err instanceof Error ? err.message : 'Failed to start game';
+        io.to(sessionId).emit('game:start-failed', { message });
+      }
+    }, MAIN_COUNTDOWN_SECONDS * 1000);
+  }, PRACTICE_REVEAL_MS);
+}
 
 interface RosterEntry {
   userId: string;
@@ -131,14 +223,26 @@ export function registerGameRoomHandlers(io: Server, socket: Socket): void {
 
       socket.emit('room:joined', { role, teamId, teamName });
 
+      // Someone (re)joining — e.g. after a refresh — needs the current mic readiness too
+      const readyUserIds = micReadyMap.get(sessionId);
+      if (readyUserIds?.size) {
+        socket.emit('room:mic-status', { readyUserIds: Array.from(readyUserIds) });
+      }
+
       // Send current game state
       const catState = getCategoriesState(sessionId);
       const trivState = getTriviaState(sessionId);
       const state = getCurrentState(sessionId) ?? getCurrentScrambleState(sessionId) ?? getCurrentChainState(sessionId)
         ?? (catState ? { categories: catState, currentTurnTeamId: catState.currentTurnTeamId, timeLeft: catState.timeLeft } : null)
         ?? (trivState ? { trivia: trivState, currentTurnTeamId: trivState.currentTurnTeamId, timeLeft: trivState.timeLeft } : null);
+      const flow = startFlows.get(sessionId);
+      if (flow?.phase === 'countdown' && flow.countdownShown) {
+        const startsIn = Math.max(0, Math.ceil((flow.startsAt - Date.now()) / 1000));
+        socket.emit('practice:ended', { startsIn });
+      }
+
       if (state) {
-        socket.emit('game:state', state);
+        socket.emit('game:state', { ...state, practice: flow?.phase === 'practice' });
 
         if (isParticipant) {
           if (hangmanSession) {
@@ -259,59 +363,34 @@ export function registerGameRoomHandlers(io: Server, socket: Socket): void {
       socket.emit('error', { message: 'Admin access required' });
       return;
     }
+    // Already running (practice, countdown or the game itself) — ignore repeat presses
+    if (startFlows.has(sessionId) || getActiveSession(sessionId)) return;
+
     try {
       const dbSession = await prisma.gameSession.findUnique({
         where: { id: sessionId },
-        select: { gameType: true },
+        select: { gameType: true, status: true },
       });
-
       const gameType = dbSession?.gameType as string | undefined;
-      if (gameType === 'WORD_SCRAMBLE') {
-        await startScrambleGame(io, sessionId);
-      } else if (gameType === 'WORD_CHAIN') {
-        await startChainGame(io, sessionId);
-      } else if (gameType === 'BIBLE_CATEGORIES') {
-        await startCategoriesGame(io, sessionId);
-      } else if (gameType === 'BIBLE_TRIVIA') {
-        await startTriviaGame(io, sessionId);
-      } else {
-        await startGame(io, sessionId);
+
+      // Practice runs once, before the game has ever started
+      if (dbSession && dbSession.status !== 'IN_PROGRESS' && !practiceDone.has(sessionId)) {
+        practiceDone.add(sessionId);
+        startFlows.set(sessionId, { phase: 'practice', countdownShown: false, startsAt: 0 });
+        try {
+          await startEngine(io, sessionId, gameType, {
+            practice: true,
+            onPracticeEnd: () => scheduleMainGame(io, sessionId, gameType),
+          });
+        } catch (err) {
+          startFlows.delete(sessionId);
+          practiceDone.delete(sessionId);
+          throw err;
+        }
+        return;
       }
 
-      // Register all online participants into the active session
-      const hangmanSession = activeSessions.get(sessionId);
-      const scrambleSession = activeScrambleSessions.get(sessionId);
-      const chainSession = activeChainSessions.get(sessionId);
-      const activeSession = hangmanSession ?? scrambleSession ?? chainSession;
-
-      if (activeSession) {
-        const socketsInRoom = await io.in(sessionId).fetchSockets();
-        for (const s of socketsInRoom) {
-          const su = s.data.user as AuthUser;
-          if (activeSession.participantTeams.has(su.id)) {
-            if (hangmanSession) registerParticipantSocket(hangmanSession, su.id, s.id);
-            else if (scrambleSession) registerScrambleParticipantSocket(scrambleSession, su.id, s.id);
-            else if (chainSession) registerChainParticipantSocket(chainSession, su.id, s.id);
-          }
-        }
-
-        if (hangmanSession) {
-          for (const [uid, sid] of Array.from(hangmanSession.participantSockets.entries())) {
-            const tid = hangmanSession.participantTeams.get(uid);
-            io.to(sid).emit('mic:control', { enabled: tid === hangmanSession.currentTurnTeamId });
-          }
-        } else if (scrambleSession) {
-          for (const [uid, sid] of Array.from(scrambleSession.participantSockets.entries())) {
-            const tid = scrambleSession.participantTeams.get(uid);
-            io.to(sid).emit('mic:control', { enabled: tid === scrambleSession.currentTurnTeamId });
-          }
-        } else if (chainSession) {
-          for (const [uid, sid] of Array.from(chainSession.participantSockets.entries())) {
-            const tid = chainSession.participantTeams.get(uid);
-            io.to(sid).emit('mic:control', { enabled: tid === chainSession.currentTurnTeamId });
-          }
-        }
-      }
+      await startEngine(io, sessionId, gameType);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to start game';
       socket.emit('error', { message: msg });
@@ -340,6 +419,11 @@ export function registerGameRoomHandlers(io: Server, socket: Socket): void {
   socket.on('admin:end', async ({ sessionId }: { sessionId: string }) => {
     if (!isAdmin(user)) {
       socket.emit('error', { message: 'Admin access required' });
+      return;
+    }
+    // Ending now would save the practice scores as the result
+    if (startFlows.has(sessionId)) {
+      socket.emit('error', { message: 'Practice round in progress. The main game starts automatically after it.' });
       return;
     }
 

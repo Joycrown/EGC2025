@@ -55,6 +55,9 @@ export async function GET(request: NextRequest) {
         where: whereClause,
         select: {
           id: true,
+          day1At: true,
+          day2At: true,
+          day3At: true,
           User: {
             select: {
               fullName: true,
@@ -71,8 +74,14 @@ export async function GET(request: NextRequest) {
       prisma.attendance.count({ where: whereClause }),
     ]);
 
+    // Only the selected day's check-in time is relevant to the list
+    const attendees = attendance.map(({ day1At, day2At, day3At, ...rest }) => ({
+      ...rest,
+      checkedInAt: { day1: day1At, day2: day2At, day3: day3At }[day as 'day1' | 'day2' | 'day3'],
+    }));
+
     return NextResponse.json({
-      attendees: attendance,
+      attendees,
       totalAttendees,
       totalPages: Math.ceil(totalAttendees / pageSize),
     });

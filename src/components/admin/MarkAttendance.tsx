@@ -15,13 +15,18 @@ interface UserSearchResult {
 type ConferenceDay = 'day1' | 'day2' | 'day3';
 
 const CONFERENCE_DAYS = [
-  { value: 'day1' as ConferenceDay, day: 'Friday',   date: '11 December 2026', fullDate: new Date('2026-12-11T00:00:00') },
-  { value: 'day2' as ConferenceDay, day: 'Saturday', date: '12 December 2026', fullDate: new Date('2026-12-12T00:00:00') },
-  { value: 'day3' as ConferenceDay, day: 'Sunday',   date: '13 December 2026', fullDate: new Date('2026-12-13T00:00:00') },
+  { value: 'day1' as ConferenceDay, day: 'Friday',   date: '11 December 2026', iso: '2026-12-11', dayOfMonth: 11 },
+  { value: 'day2' as ConferenceDay, day: 'Saturday', date: '12 December 2026', iso: '2026-12-12', dayOfMonth: 12 },
+  { value: 'day3' as ConferenceDay, day: 'Sunday',   date: '13 December 2026', iso: '2026-12-13', dayOfMonth: 13 },
 ];
 
-const today = new Date();
-today.setHours(0, 0, 0, 0);
+// Default to today's conference day in Nigeria; before the conference the first
+// day, after it the last. Every day stays selectable so admins can fill in past days.
+function defaultConferenceDay(): ConferenceDay {
+  const todayInNigeria = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(new Date()); // YYYY-MM-DD
+  const upcoming = CONFERENCE_DAYS.find(d => d.iso >= todayInNigeria);
+  return (upcoming ?? CONFERENCE_DAYS[CONFERENCE_DAYS.length - 1]).value;
+}
 
 const MarkAttendance = () => {
   const [searchTerm, setSearchTerm] = useState('');
@@ -32,10 +37,7 @@ const MarkAttendance = () => {
   const [message, setMessage] = useState('');
   const [isError, setIsError] = useState(false);
 
-  const availableDays = CONFERENCE_DAYS.filter(d => d.fullDate >= today);
-  const [conferenceDay, setConferenceDay] = useState<ConferenceDay>(
-    availableDays[0]?.value ?? 'day1'
-  );
+  const [conferenceDay, setConferenceDay] = useState<ConferenceDay>(defaultConferenceDay);
 
   useEffect(() => {
     if (!debouncedSearchTerm) { setSearchResults([]); setMessage(''); return; }
@@ -97,26 +99,22 @@ const MarkAttendance = () => {
           <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">Select Conference Day</p>
           <div className="flex flex-wrap gap-3">
             {CONFERENCE_DAYS.map(d => {
-              const isPast = d.fullDate < today;
               const isActive = conferenceDay === d.value;
               return (
                 <button
                   key={d.value}
-                  onClick={() => !isPast && setConferenceDay(d.value)}
-                  disabled={isPast}
+                  onClick={() => setConferenceDay(d.value)}
                   className={`group flex items-center gap-3 px-4 py-3 rounded-xl border-2 transition-all ${
                     isActive
                       ? 'border-red-600 bg-red-600 text-white shadow-md shadow-red-100'
-                      : isPast
-                      ? 'border-gray-100 bg-gray-50 text-gray-300 cursor-not-allowed'
                       : 'border-gray-200 bg-white text-gray-700 hover:border-red-300 hover:text-red-600'
                   }`}
                 >
                   <div className={`w-10 h-10 rounded-lg flex flex-col items-center justify-center leading-none ${
-                    isActive ? 'bg-white/20' : isPast ? 'bg-gray-100' : 'bg-red-50 text-red-600'
+                    isActive ? 'bg-white/20' : 'bg-red-50 text-red-600'
                   }`}>
                     <span className="text-[10px] font-semibold uppercase">{d.day.slice(0, 3)}</span>
-                    <span className="text-lg font-bold leading-tight">{d.fullDate.getDate()}</span>
+                    <span className="text-lg font-bold leading-tight">{d.dayOfMonth}</span>
                   </div>
                   <div className="text-left">
                     <div className="font-semibold text-sm">{d.day}</div>

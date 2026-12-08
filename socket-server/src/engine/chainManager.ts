@@ -1,5 +1,5 @@
 import { Server, Socket } from 'socket.io';
-import { ActiveChainSession, ChainClientState, GameStatePayload } from '../types';
+import { ActiveChainSession, ChainClientState, GameStatePayload, StartOptions } from '../types';
 import { pickSafeLetter, nextRequiredLetter } from '../games/wordChain';
 import { validateWord } from '../games/wordValidator';
 import { logTurn, persistScore, finalizeSession } from './scoreEngine';
@@ -10,6 +10,7 @@ export const activeChainSessions = new Map<string, ActiveChainSession>();
 const TURN_SECONDS = 40;
 const TOTAL_TURNS = 40;        // 20 per half, 10 per team per half
 const HALF_TIME_SECONDS = 30;  // auto-resume break between halves
+const PRACTICE_TURNS = 4;      // practice round: 2 turns per team, no half-time
 const POINTS_BIBLE = 3;   // word found in the curated Bible bank
 const POINTS_ENGLISH = 1; // valid English word not in Bible bank
 const MIN_WORD_LENGTH = 4;
@@ -37,6 +38,7 @@ function buildStatePayload(session: ActiveChainSession): GameStatePayload {
     currentTurnTeamId: session.currentTurnTeamId,
     timeLeft: session.timeLeft,
     status: session.status,
+    practice: session.practice,
     chain: toChainClientState(session),
   };
 }
@@ -79,12 +81,14 @@ async function handleTurnTimeout(io: Server, session: ActiveChainSession): Promi
     requiredLetter: session.requiredLetter,
   });
 
-  await logTurn(session.sessionId, session.currentTurnTeamId, null, { type: 'timeout' }, false, 0);
-  await persistScore(session.sessionId, session.teamAScore, session.teamBScore);
+  if (!session.practice) {
+    await logTurn(session.sessionId, session.currentTurnTeamId, null, { type: 'timeout' }, false, 0);
+    await persistScore(session.sessionId, session.teamAScore, session.teamBScore);
+  }
 
-  if (session.turnNumber >= TOTAL_TURNS) {
+  if (session.turnNumber >= session.totalTurns) {
     await endGame(io, session);
-  } else if (session.turnNumber === TOTAL_TURNS / 2 && session.currentHalf === 1) {
+  } else if (!session.practice && session.turnNumber === TOTAL_TURNS / 2 && session.currentHalf === 1) {
     setTimeout(() => triggerHalfTime(io, session), 3000);
   } else {
     switchTurn(session);
@@ -147,6 +151,13 @@ async function endGame(io: Server, session: ActiveChainSession): Promise<void> {
   if (session.halfTimeTimer) { clearTimeout(session.halfTimeTimer); session.halfTimeTimer = null; }
   session.status = 'completed';
 
+  // Practice never produces a result — hand back to the room to start the real game
+  if (session.practice) {
+    activeChainSessions.delete(session.sessionId);
+    session.onPracticeEnd?.();
+    return;
+  }
+
   const winnerId =
     session.teamAScore > session.teamBScore ? session.teamAId :
     session.teamBScore > session.teamAScore ? session.teamBId : null;
@@ -169,7 +180,7 @@ async function endGame(io: Server, session: ActiveChainSession): Promise<void> {
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-export async function startChainGame(io: Server, sessionId: string): Promise<void> {
+export async function startChainGame(io: Server, sessionId: string, opts: StartOptions = {}): Promise<void> {
   const dbSession = await prisma.gameSession.findUnique({
     where: { id: sessionId },
     include: { teamA: true, teamB: true, roster: { include: { user: true } } },
@@ -183,7 +194,8 @@ export async function startChainGame(io: Server, sessionId: string): Promise<voi
 
   const assignment = dbSession.poolAssignment as { words?: string[], testMode?: boolean } | null;
   const testMode = assignment?.testMode === true;
-  const totalTurns = testMode ? 6 : TOTAL_TURNS;
+  const practice = opts.practice === true;
+  const totalTurns = practice ? PRACTICE_TURNS : testMode ? 6 : TOTAL_TURNS;
 
   const startingLetter = pickSafeLetter();
 
@@ -209,14 +221,19 @@ export async function startChainGame(io: Server, sessionId: string): Promise<voi
     participantTeams,
     status: 'in_progress',
     currentHalf: 1,
+    practice,
+    onPracticeEnd: opts.onPracticeEnd,
   };
 
   activeChainSessions.set(sessionId, session);
 
-  await prisma.gameSession.update({
-    where: { id: sessionId },
-    data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
-  });
+  // Practice leaves the database alone — the game only "starts" with the real round
+  if (!practice) {
+    await prisma.gameSession.update({
+      where: { id: sessionId },
+      data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
+    });
+  }
 
   io.to(sessionId).emit('game:started', buildStatePayload(session));
   io.to(sessionId).emit('chain:turn', {
@@ -278,7 +295,9 @@ export async function handleChainGuess(
 
   if (!valid) {
     session.wrongAttempts.push(upper);
-    await logTurn(session.sessionId, userTeamId, userId, { type: 'word', value: upper }, false, 0);
+    if (!session.practice) {
+      await logTurn(session.sessionId, userTeamId, userId, { type: 'word', value: upper }, false, 0);
+    }
 
     const teamName = userTeamId === session.teamAId ? session.teamAName : session.teamBName;
     io.to(sessionId).emit('chain:attempt', { word: upper, teamId: userTeamId, teamName, isBibleWord: false });
@@ -299,8 +318,10 @@ export async function handleChainGuess(
 
   const teamName = userTeamId === session.teamAId ? session.teamAName : session.teamBName;
 
-  await logTurn(session.sessionId, userTeamId, userId, { type: 'word', value: upper }, true, points);
-  await persistScore(sessionId, session.teamAScore, session.teamBScore);
+  if (!session.practice) {
+    await logTurn(session.sessionId, userTeamId, userId, { type: 'word', value: upper }, true, points);
+    await persistScore(sessionId, session.teamAScore, session.teamBScore);
+  }
 
   io.to(sessionId).emit('chain:correct', {
     word: upper,
@@ -316,9 +337,9 @@ export async function handleChainGuess(
     teamBScore: session.teamBScore,
   });
 
-  if (session.turnNumber >= TOTAL_TURNS) {
+  if (session.turnNumber >= session.totalTurns) {
     await endGame(io, session);
-  } else if (session.turnNumber === TOTAL_TURNS / 2 && session.currentHalf === 1) {
+  } else if (!session.practice && session.turnNumber === TOTAL_TURNS / 2 && session.currentHalf === 1) {
     setTimeout(() => triggerHalfTime(io, session), 3000);
   } else {
     switchTurn(session);

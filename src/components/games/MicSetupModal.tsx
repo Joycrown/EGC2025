@@ -102,6 +102,31 @@ export default function MicSetupModal({ state, onRequest, onTest, onConfirm, onS
           </>
         )}
 
+        {/* Coming back — mic was already tested for this game */}
+        {state === 'remembered' && (
+          <>
+            <div className="mx-auto mb-4 w-16 h-16 rounded-full flex items-center justify-center text-3xl bg-green-900/60 text-green-400">
+              🎙️
+            </div>
+            <h2 className="text-lg font-bold text-white mb-2">Welcome back</h2>
+            <p className="text-sm text-gray-400 mb-5">
+              Your mic was already checked for this game. Tap below to rejoin.
+            </p>
+            <button
+              onClick={onConfirm}
+              className="w-full py-3 rounded-xl bg-green-700 hover:bg-green-600 text-white font-semibold text-sm mb-3"
+            >
+              Rejoin game
+            </button>
+            <button
+              onClick={onTest}
+              className="w-full py-2 rounded-xl text-gray-500 hover:text-gray-400 text-sm"
+            >
+              Test my mic again
+            </button>
+          </>
+        )}
+
         {/* Step 2 — Recording */}
         {state === 'testing' && (
           <>

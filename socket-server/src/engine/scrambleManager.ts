@@ -1,5 +1,5 @@
 import { Server, Socket } from 'socket.io';
-import { ActiveScrambleSession, GameStatePayload } from '../types';
+import { ActiveScrambleSession, GameStatePayload, StartOptions } from '../types';
 import { pickWordWithDifficulty, scrambleWord, toScrambleClientState, isCorrectAnswer } from '../games/wordScramble';
 import { WORD_BANK, TEST_WORD_BANK_WORDS } from '../games/hangman';
 import { logTurn, persistScore, finalizeSession } from './scoreEngine';
@@ -11,6 +11,7 @@ const TURN_SECONDS = 30;
 const TOTAL_WORDS = 40;        // 20 per half, 10 per team per half
 const WORD_POINTS = 5;
 const HALF_TIME_SECONDS = 30;  // auto-resume break between halves
+const PRACTICE_WORDS = 4;      // practice round: 2 words per team, no half-time
 
 function buildStatePayload(session: ActiveScrambleSession): GameStatePayload {
   return {
@@ -25,6 +26,7 @@ function buildStatePayload(session: ActiveScrambleSession): GameStatePayload {
     currentTurnTeamId: session.currentTurnTeamId,
     timeLeft: session.timeLeft,
     status: session.status,
+    practice: session.practice,
     scramble: toScrambleClientState(
       session.scrambledWord,
       session.category,
@@ -77,12 +79,14 @@ async function handleWordTimeout(io: Server, session: ActiveScrambleSession): Pr
     teamName,
   });
 
-  await logTurn(session.sessionId, session.currentTurnTeamId, null, { type: 'timeout' }, false, 0);
-  await persistScore(session.sessionId, session.teamAScore, session.teamBScore);
+  if (!session.practice) {
+    await logTurn(session.sessionId, session.currentTurnTeamId, null, { type: 'timeout' }, false, 0);
+    await persistScore(session.sessionId, session.teamAScore, session.teamBScore);
+  }
 
-  if (session.wordNumber >= TOTAL_WORDS) {
+  if (session.wordNumber >= session.totalWords) {
     await endGame(io, session);
-  } else if (session.wordNumber === TOTAL_WORDS / 2 && session.currentHalf === 1) {
+  } else if (!session.practice && session.wordNumber === TOTAL_WORDS / 2 && session.currentHalf === 1) {
     setTimeout(() => triggerHalfTime(io, session), 3000);
   } else {
     switchTurn(session);
@@ -151,6 +155,13 @@ async function endGame(io: Server, session: ActiveScrambleSession): Promise<void
   if (session.halfTimeTimer) { clearTimeout(session.halfTimeTimer); session.halfTimeTimer = null; }
   session.status = 'completed';
 
+  // Practice never produces a result — hand back to the room to start the real game
+  if (session.practice) {
+    activeScrambleSessions.delete(session.sessionId);
+    session.onPracticeEnd?.();
+    return;
+  }
+
   const winnerId =
     session.teamAScore > session.teamBScore ? session.teamAId :
     session.teamBScore > session.teamAScore ? session.teamBId : null;
@@ -173,7 +184,7 @@ async function endGame(io: Server, session: ActiveScrambleSession): Promise<void
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-export async function startScrambleGame(io: Server, sessionId: string): Promise<void> {
+export async function startScrambleGame(io: Server, sessionId: string, opts: StartOptions = {}): Promise<void> {
   const dbSession = await prisma.gameSession.findUnique({
     where: { id: sessionId },
     include: { teamA: true, teamB: true, roster: { include: { user: true } } },
@@ -184,7 +195,9 @@ export async function startScrambleGame(io: Server, sessionId: string): Promise<
 
   const assignment = dbSession.poolAssignment as { words?: string[], testMode?: boolean } | null;
   const testMode = assignment?.testMode === true;
-  const preUsed = testMode
+  const practice = opts.practice === true;
+  // Practice and test games draw only from the sample words, which are never in tournament pools
+  const preUsed = testMode || practice
     ? WORD_BANK.filter(e => !TEST_WORD_BANK_WORDS.includes(e.word)).map(e => e.word)
     : (assignment?.words ? WORD_BANK.filter(e => !assignment.words!.includes(e.word)).map(e => e.word) : []);
 
@@ -210,21 +223,26 @@ export async function startScrambleGame(io: Server, sessionId: string): Promise<
     category: firstEntry.category,
     hint: firstEntry.hint ?? '',
     wordNumber: 1,
-    totalWords: TOTAL_WORDS,
+    totalWords: practice ? PRACTICE_WORDS : TOTAL_WORDS,
     wordSolved: false,
     participantSockets: new Map(),
     participantTeams,
     status: 'in_progress',
     currentHalf: 1,
     usedWords: [...preUsed, firstEntry.word],
+    practice,
+    onPracticeEnd: opts.onPracticeEnd,
   };
 
   activeScrambleSessions.set(sessionId, session);
 
-  await prisma.gameSession.update({
-    where: { id: sessionId },
-    data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
-  });
+  // Practice leaves the database alone — the game only "starts" with the real round
+  if (!practice) {
+    await prisma.gameSession.update({
+      where: { id: sessionId },
+      data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
+    });
+  }
 
   io.to(sessionId).emit('game:started', buildStatePayload(session));
   io.to(sessionId).emit('scramble:turn', {
@@ -266,8 +284,10 @@ export async function handleScrambleGuess(
 
     const teamName = userTeamId === session.teamAId ? session.teamAName : session.teamBName;
 
-    await logTurn(session.sessionId, userTeamId, userId, { type: 'answer', value: answer.toUpperCase() }, true, WORD_POINTS);
-    await persistScore(sessionId, session.teamAScore, session.teamBScore);
+    if (!session.practice) {
+      await logTurn(session.sessionId, userTeamId, userId, { type: 'answer', value: answer.toUpperCase() }, true, WORD_POINTS);
+      await persistScore(sessionId, session.teamAScore, session.teamBScore);
+    }
 
     io.to(sessionId).emit('scramble:correct', {
       word: session.currentWord,
@@ -280,9 +300,9 @@ export async function handleScrambleGuess(
       teamBScore: session.teamBScore,
     });
 
-    if (session.wordNumber >= TOTAL_WORDS) {
+    if (session.wordNumber >= session.totalWords) {
       await endGame(io, session);
-    } else if (session.wordNumber === TOTAL_WORDS / 2 && session.currentHalf === 1) {
+    } else if (!session.practice && session.wordNumber === TOTAL_WORDS / 2 && session.currentHalf === 1) {
       setTimeout(() => triggerHalfTime(io, session), 3000);
     } else {
       switchTurn(session);
@@ -291,7 +311,9 @@ export async function handleScrambleGuess(
   } else {
     // Wrong — team keeps trying within the remaining turn time
     const teamName = userTeamId === session.teamAId ? session.teamAName : session.teamBName;
-    await logTurn(session.sessionId, userTeamId, userId, { type: 'answer', value: answer.toUpperCase() }, false, 0);
+    if (!session.practice) {
+      await logTurn(session.sessionId, userTeamId, userId, { type: 'answer', value: answer.toUpperCase() }, false, 0);
+    }
 
     io.to(sessionId).emit('scramble:wrong', {
       teamId: userTeamId,

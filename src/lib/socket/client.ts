@@ -54,13 +54,28 @@ export function getSocket(token: string): Socket {
       auth: { token },
       transports: [...transports],
       autoConnect: false,
-      reconnectionAttempts: 5,
+      // Never give up. Phones pause the network while the page is in the
+      // background, and the socket server can take a minute to restart; with a
+      // retry limit the socket would stop for good and the page needed a refresh.
+      reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
       timeout: 10000,
     });
   }
 
   return socket;
+}
+
+/**
+ * Reconnect right away instead of waiting for the next scheduled retry.
+ * Used when the player comes back to the tab — background tabs throttle timers,
+ * so the pending retry could be a long way off.
+ */
+export function reconnectNow(): void {
+  if (!socket || socket.connected) return;
+  socket.disconnect(); // cancels the pending retry
+  socket.connect();
 }
 
 export function disconnectSocket(): void {

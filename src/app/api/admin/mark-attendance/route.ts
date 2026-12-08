@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { prisma } from '@/lib/db/prismaClient';
 import { Role } from '@prisma/client';
 import { verifyAuth } from '@/lib/auth/utils';
 import { getActiveEdition } from '@/lib/editions/activeEdition';
+import { markPresent } from '@/lib/attendance/markPresent';
+import { DAY_NAMES } from '@/lib/qr/token';
 import { z } from 'zod';
 
 const markAttendanceSchema = z.object({
@@ -28,22 +29,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'No active conference edition configured' }, { status: 400 });
     }
 
-    const results = [];
+    // Admins can mark any day at any time — the QR check-in switch doesn't apply here
     for (const userId of userIds) {
-      const record = await prisma.attendance.upsert({
-        where: { userId_editionId: { userId, editionId: activeEdition.id } },
-        update: { [conferenceDay]: true },
-        create: {
-          userId,
-          editionId: activeEdition.id,
-          [conferenceDay]: true,
-        },
-      });
-      results.push(record);
+      await markPresent(userId, activeEdition.id, conferenceDay);
     }
 
     return NextResponse.json({
-      message: `Successfully marked ${results.length} user(s) as present for ${conferenceDay}.`,
+      message: `Successfully marked ${userIds.length} user(s) as present for ${DAY_NAMES[conferenceDay]}.`,
     }, { status: 200 });
 
   } catch (error: unknown) {

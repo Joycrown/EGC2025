@@ -11,7 +11,17 @@ export interface AgoraConfig {
   role: 'publisher' | 'subscriber';
 }
 
-export function useAgora(config: AgoraConfig | null, micEnabled: boolean) {
+interface TokenHandlers {
+  // Fetch a fresh token for the same channel/uid (Agora tokens last 1 hour).
+  renewToken?: () => Promise<string | null>;
+  // The token already ran out — the caller should supply a new config to rejoin.
+  onTokenExpired?: () => void;
+}
+
+export function useAgora(config: AgoraConfig | null, micEnabled: boolean, handlers?: TokenHandlers) {
+  // Kept in a ref so new handler functions don't re-run the join effect.
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const clientRef = useRef<any>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -52,6 +62,17 @@ export function useAgora(config: AgoraConfig | null, micEnabled: boolean) {
 
         client.on('user-unpublished', (_user: IAgoraRTCRemoteUser, mediaType: string) => {
           if (mediaType === 'audio' && mounted) setRemoteCount(c => Math.max(0, c - 1));
+        });
+
+        // Fired ~30 s before the token runs out: swap in a new one without dropping the call.
+        client.on('token-privilege-will-expire', async () => {
+          const fresh = await handlersRef.current?.renewToken?.().catch(() => null);
+          if (fresh && mounted) await client.renewToken(fresh).catch(() => {});
+        });
+
+        // Renewal didn't happen in time (e.g. the tab was asleep) — rejoin with a new token.
+        client.on('token-privilege-did-expire', () => {
+          if (mounted) handlersRef.current?.onTokenExpired?.();
         });
 
         await client.join(appId, channel, token, uid);

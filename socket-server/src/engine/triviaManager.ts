@@ -2,6 +2,7 @@ import { Server } from 'socket.io';
 import { prisma } from '../db/prisma';
 import { pickQuestions, TriviaQuestion, TRIVIA_QUESTIONS, TEST_TRIVIA_QUESTIONS } from '../games/bibleTrivia';
 import { persistScore, finalizeSession } from './scoreEngine';
+import { PracticeFields, StartOptions } from '../types';
 
 const BUZZ_WINDOW_SECONDS = 20;   // time to buzz in
 const ANSWER_SECONDS = 12;         // time to answer after buzzing
@@ -10,10 +11,11 @@ const QUESTIONS_PER_GAME = 20;   // 10 per half
 const POINTS_FIRST = 5;
 const POINTS_SECOND = 3;           // answering after other team passed
 const HALF_TIME_SECONDS = 30;     // auto-resume break between halves
+const PRACTICE_QUESTIONS = 4;     // practice round, no half-time
 
 type PhaseType = 'buzzing' | 'answering' | 'passing' | 'reveal';
 
-interface ActiveTriviaSession {
+interface ActiveTriviaSession extends PracticeFields {
   sessionId: string;
   teamAId: string;
   teamBId: string;
@@ -102,12 +104,19 @@ async function revealAndAdvance(io: Server, s: ActiveTriviaSession, correctTeamI
     teamBScore: s.teamBScore,
   });
 
-  await persistScore(s.sessionId, s.teamAScore, s.teamBScore);
+  if (!s.practice) await persistScore(s.sessionId, s.teamAScore, s.teamBScore);
 
   s.currentIndex++;
 
   if (s.currentIndex >= s.totalQuestions) {
     if (s.halfTimeTimer) { clearTimeout(s.halfTimeTimer); s.halfTimeTimer = null; }
+
+    // Practice never produces a result — hand back to the room to start the real game
+    if (s.practice) {
+      activeTrivaSessions.delete(s.sessionId);
+      s.onPracticeEnd?.();
+      return;
+    }
     const winnerId = s.teamAScore > s.teamBScore ? s.teamAId
       : s.teamBScore > s.teamAScore ? s.teamBId : null;
 
@@ -125,7 +134,7 @@ async function revealAndAdvance(io: Server, s: ActiveTriviaSession, correctTeamI
   }
 
   // Check for half-time
-  if (s.currentIndex === s.totalQuestions / 2 && s.currentHalf === 1) {
+  if (!s.practice && s.currentIndex === s.totalQuestions / 2 && s.currentHalf === 1) {
     setTimeout(() => {
       s.phase = 'buzzing';
       s.buzzedTeamId = null;
@@ -174,7 +183,7 @@ function startBuzzWindow(io: Server, s: ActiveTriviaSession) {
 
 // ── Public API ────────────────────────────────────────────────────
 
-export async function startTriviaGame(io: Server, sessionId: string) {
+export async function startTriviaGame(io: Server, sessionId: string, opts: StartOptions = {}) {
   const dbSession = await prisma.gameSession.findUnique({
     where: { id: sessionId },
     select: { teamAId: true, teamBId: true, poolAssignment: true },
@@ -183,7 +192,11 @@ export async function startTriviaGame(io: Server, sessionId: string) {
 
   const assignment = dbSession.poolAssignment as { questionIds?: string[], testMode?: boolean } | null;
   const testMode = assignment?.testMode === true;
-  const questions: TriviaQuestion[] = testMode
+  const practice = opts.practice === true;
+  // Practice: a few random sample questions (never in tournament pools)
+  const questions: TriviaQuestion[] = practice
+    ? [...TEST_TRIVIA_QUESTIONS].sort(() => Math.random() - 0.5).slice(0, PRACTICE_QUESTIONS)
+    : testMode
     ? TEST_TRIVIA_QUESTIONS.slice(0, QUESTIONS_PER_GAME)
     : (assignment?.questionIds
         ? TRIVIA_QUESTIONS.filter(q => assignment.questionIds!.includes(q.id)).slice(0, QUESTIONS_PER_GAME)
@@ -214,14 +227,19 @@ export async function startTriviaGame(io: Server, sessionId: string) {
     halfTimeTimer: null,
     timeLeft: BUZZ_WINDOW_SECONDS,
     currentHalf: 1,
+    practice,
+    onPracticeEnd: opts.onPracticeEnd,
   };
 
   activeTrivaSessions.set(sessionId, session);
 
-  await prisma.gameSession.update({
-    where: { id: sessionId },
-    data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
-  });
+  // Practice leaves the database alone — the game only "starts" with the real round
+  if (!practice) {
+    await prisma.gameSession.update({
+      where: { id: sessionId },
+      data: { status: 'IN_PROGRESS', startedAt: new Date(), currentTurnTeamId: dbSession.teamAId },
+    });
+  }
 
   io.to(sessionId).emit('game:started', {
     sessionId,
@@ -233,6 +251,7 @@ export async function startTriviaGame(io: Server, sessionId: string) {
     currentTurnTeamId: session.currentTurnTeamId,
     timeLeft: BUZZ_WINDOW_SECONDS,
     status: 'IN_PROGRESS',
+    practice,
     trivia: buildClientState(session),
   });
 
