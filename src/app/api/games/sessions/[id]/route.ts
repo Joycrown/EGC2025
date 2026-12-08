@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyAuth } from '@/lib/auth/utils';
 import { prisma } from '@/lib/db/prismaClient';
 import { sendEmailAsync, generateScheduleChangeEmail, generateGameInviteEmail } from '@/lib/email/emailService';
+import { MAIN_SITE_URL } from '@/lib/siteUrl';
 
 const GAME_LABELS: Record<string, string> = {
   HANGMAN: 'Hangman — Biblical Terms',
@@ -116,7 +117,7 @@ async function sendSessionEmails(session: {
 }) {
   const appUrl =
     process.env.APP_ENV === 'production'
-      ? (process.env.NEXT_PUBLIC_PRODUCTION_URL ?? 'https://egc-conference.vercel.app')
+      ? (process.env.NEXT_PUBLIC_PRODUCTION_URL ?? MAIN_SITE_URL)
       : (process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000');
 
   const gameLabel = GAME_LABELS[session.gameType] ?? session.gameType;

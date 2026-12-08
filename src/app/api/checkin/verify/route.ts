@@ -1,17 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyCheckinToken, DAY_LABELS } from '@/lib/qr/token';
+import { DAY_LABELS, DAY_DATES } from '@/lib/qr/token';
+import { checkCheckinToken } from '@/lib/checkin/gate';
 
 export async function GET(request: NextRequest) {
-  const token = request.nextUrl.searchParams.get('token');
-  if (!token) return NextResponse.json({ valid: false, error: 'No token provided' }, { status: 400 });
+  try {
+    const gate = await checkCheckinToken(request.nextUrl.searchParams.get('token'));
+    if (!gate.ok) return NextResponse.json({ valid: false, reason: gate.reason, error: gate.error }, { status: 400 });
 
-  const result = verifyCheckinToken(token);
-  if (!result.valid) return NextResponse.json({ valid: false, error: result.error }, { status: 400 });
-
-  return NextResponse.json({
-    valid: true,
-    day: result.token!.day,
-    dayLabel: DAY_LABELS[result.token!.day],
-    date: result.token!.date,
-  });
+    return NextResponse.json({
+      valid: true,
+      day: gate.day,
+      dayLabel: DAY_LABELS[gate.day],
+      date: DAY_DATES[gate.day],
+    });
+  } catch (err) {
+    console.error('Verify check-in error:', err);
+    return NextResponse.json({ valid: false, error: 'Server error' }, { status: 500 });
+  }
 }

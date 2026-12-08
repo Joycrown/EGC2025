@@ -6,6 +6,8 @@ import { Role } from '@prisma/client';
 
 interface Attendee {
   id: string;
+  /** First time they were marked present for the selected day; null for older records */
+  checkedInAt: string | null;
   User: {
     fullName: string;
     email: string;
@@ -29,7 +31,7 @@ const DAY_KEYS: ConferenceDay[] = ['day1', 'day2', 'day3'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Edition dates are stored as midnight UTC, so format them in UTC to get the right calendar day
-function editionDays(edition: Edition): { value: ConferenceDay; label: string; date: string }[] {
+function editionDays(edition: Edition): { value: ConferenceDay; label: string; date: string; iso: string }[] {
   const start = new Date(edition.startDate).getTime();
   return DAY_KEYS.map((value, i) => {
     const d = new Date(start + i * DAY_MS);
@@ -37,8 +39,20 @@ function editionDays(edition: Edition): { value: ConferenceDay; label: string; d
       value,
       label: d.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' }),
       date: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }),
+      iso: d.toISOString().slice(0, 10),
     };
   });
+}
+
+// Check-in time in Nigeria time. If it was recorded on a different day than the
+// conference day (an admin filling it in later), show the date too.
+function formatCheckedIn(checkedInAt: string | null, dayIso: string | undefined): string {
+  if (!checkedInAt) return '—';
+  const at = new Date(checkedInAt);
+  const time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'Africa/Lagos' });
+  const dateInNigeria = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(at); // YYYY-MM-DD
+  if (dateInNigeria === dayIso) return time;
+  return `${at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'Africa/Lagos' })}, ${time}`;
 }
 
 // e.g. "December 11–13" (or "November 30 – December 2" across months)
@@ -94,6 +108,7 @@ const AttendanceViewer = () => {
 
   const selectedEdition = editions.find(e => e.id === selectedEditionId) ?? null;
   const days = selectedEdition ? editionDays(selectedEdition) : [];
+  const selectedDayIso = days.find(d => d.value === selectedDay)?.iso;
 
   const fetchAttendees = useCallback(async (editionId: string, day: ConferenceDay, page: number, term: string, role: string) => {
     setLoading(true);
@@ -223,6 +238,7 @@ const AttendanceViewer = () => {
                   <th className="px-6 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">Attendee</th>
                   <th className="px-6 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">Role</th>
                   <th className="px-6 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">Address</th>
+                  <th className="px-6 py-3 text-left text-xs font-semibold text-gray-400 uppercase tracking-wider">Checked in</th>
                 </tr>
               </thead>
               <tbody>
@@ -248,10 +264,11 @@ const AttendanceViewer = () => {
                       </span>
                     </td>
                     <td className="px-6 py-4 text-sm text-gray-500">{a.User.address || '—'}</td>
+                    <td className="px-6 py-4 text-sm text-gray-500 whitespace-nowrap">{formatCheckedIn(a.checkedInAt, selectedDayIso)}</td>
                   </tr>
                 )) : (
                   <tr>
-                    <td colSpan={4} className="text-center py-16 text-gray-400 text-sm">
+                    <td colSpan={5} className="text-center py-16 text-gray-400 text-sm">
                       No attendees recorded for this day yet.
                     </td>
                   </tr>

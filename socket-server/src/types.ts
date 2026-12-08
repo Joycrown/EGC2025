@@ -10,6 +10,20 @@ export interface AuthUser {
 
 export type ParticipantRole = 'participant' | 'spectator';
 
+// Options for starting any game engine. A practice round is a short warm-up
+// with sample content: nothing is saved, and when it finishes the engine calls
+// onPracticeEnd instead of ending the game.
+export interface StartOptions {
+  practice?: boolean;
+  onPracticeEnd?: () => void;
+}
+
+// Fields every engine session carries for practice rounds
+export interface PracticeFields {
+  practice: boolean;
+  onPracticeEnd?: () => void;
+}
+
 // ─── Hangman types ────────────────────────────────────────────────────────────
 
 export interface HangmanState {
@@ -39,7 +53,7 @@ export interface HangmanClientState {
   totalRounds: number;
 }
 
-export interface ActiveSession {
+export interface ActiveSession extends PracticeFields {
   sessionId: string;
   teamAId: string;
   teamBId: string;
@@ -72,7 +86,7 @@ export interface ScrambleClientState {
   wordSolved: boolean;
 }
 
-export interface ActiveScrambleSession {
+export interface ActiveScrambleSession extends PracticeFields {
   sessionId: string;
   teamAId: string;
   teamBId: string;
@@ -109,7 +123,7 @@ export interface ChainClientState {
   totalTurns: number;
 }
 
-export interface ActiveChainSession {
+export interface ActiveChainSession extends PracticeFields {
   sessionId: string;
   teamAId: string;
   teamBId: string;
@@ -148,6 +162,7 @@ export interface GameStatePayload {
   timeLeft: number;
   status: string;
   currentHalf?: number;
+  practice?: boolean;
   hangman?: HangmanClientState;
   scramble?: ScrambleClientState;
   chain?: ChainClientState;

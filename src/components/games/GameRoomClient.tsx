@@ -51,27 +51,35 @@ export default function GameRoomClient({
   const { state, guessLetter, submitScrambleAnswer, submitChainWord, submitCategoriesAnswer, buzzIn, submitTriviaAnswer, sendChat, adminStart, adminEnd, adminSecondHalf, emitMicReady } = useGameSocket(sessionId, token);
   const [showStartConfirm, setShowStartConfirm] = useState(false);
   const [halfTimeCountdown, setHalfTimeCountdown] = useState(90);
+  const [mainCountdown, setMainCountdown] = useState(0);
   const [agoraConfig, setAgoraConfig] = useState<AgoraTokenResponse | null>(null);
+
+  const fetchAgoraConfig = useCallback(async (): Promise<AgoraTokenResponse | null> => {
+    try {
+      const res = await fetch('/api/agora/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId }),
+      });
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null; // Agora not configured yet — audio disabled
+    }
+  }, [sessionId]);
 
   // Fetch Agora token on mount
   useEffect(() => {
-    async function fetchToken() {
-      try {
-        const res = await fetch('/api/agora/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setAgoraConfig(data);
-        }
-      } catch {
-        // Agora not configured yet — audio disabled
-      }
-    }
-    fetchToken();
-  }, [sessionId]);
+    fetchAgoraConfig().then(cfg => { if (cfg) setAgoraConfig(cfg); });
+  }, [fetchAgoraConfig]);
+
+  // Agora tokens last 1 hour: renew in place, or rejoin with a new config if it already expired.
+  const renewAgoraToken = useCallback(
+    async () => (await fetchAgoraConfig())?.token ?? null,
+    [fetchAgoraConfig],
+  );
+  const rejoinAgora = useCallback(() => {
+    fetchAgoraConfig().then(cfg => { if (cfg) setAgoraConfig(cfg); });
+  }, [fetchAgoraConfig]);
 
   const role = state.role ?? initialRole;
   const gs = state.gameState;
@@ -94,21 +102,28 @@ export default function GameRoomClient({
     return myTeamId === (state.turnTeamId ?? gs.currentTurnTeamId);
   })();
 
-  // Participants go through full permission + mic test (useMicSetup).
+  // Participants go through full permission + mic test (useMicSetup). A passed
+  // test is remembered for this game, so coming back only needs one tap.
   // Admins get autoConfirm=true — permission only, no test required, mic always live.
   // Spectators skip setup entirely (needsMicSetup=false → micReady immediately true).
   const needsMicSetup = isParticipant || isAdmin;
   const { state: micSetupState, requestPermission, testMic, confirmReady, skipTest } = useMicSetup(
     needsMicSetup,
-    isAdmin ? { autoConfirm: true } : undefined,
+    isAdmin ? { autoConfirm: true } : { rememberKey: sessionId },
   );
   const micReady = !needsMicSetup || micSetupState === 'confirmed' || micSetupState === 'unavailable';
-  const { joined: agoraJoined, failed: agoraFailed } = useAgora(micReady ? agoraConfig : null, effectiveMicEnabled);
+  const { joined: agoraJoined, failed: agoraFailed } = useAgora(
+    micReady ? agoraConfig : null,
+    effectiveMicEnabled,
+    { renewToken: renewAgoraToken, onTokenExpired: rejoinAgora },
+  );
 
-  // Signal mic readiness to server once setup is complete (participants only)
+  // Signal mic readiness to the server once setup is complete (participants only).
+  // Re-sent after every room join: the server ignores it until we've joined, and a
+  // reconnect is a fresh join.
   useEffect(() => {
-    if (micSetupState === 'confirmed' && isParticipant) emitMicReady();
-  }, [micSetupState, isParticipant, emitMicReady]);
+    if (micSetupState === 'confirmed' && isParticipant && state.roomJoins > 0) emitMicReady();
+  }, [micSetupState, isParticipant, state.roomJoins, emitMicReady]);
 
   // ── Sound effects (Web Audio API — no external files needed) ────────────
   const audioCtx = useRef<AudioContext | null>(null);
@@ -208,6 +223,16 @@ export default function GameRoomClient({
     return () => clearInterval(id);
   }, [state.halfTime]);
 
+  // ── Practice over → countdown to the main game ──────────────────────────
+  useEffect(() => {
+    if (state.mainStartsIn === null) return;
+    setMainCountdown(state.mainStartsIn);
+    const id = setInterval(() => {
+      setMainCountdown(prev => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [state.mainStartsIn]);
+
   // ── Winner calculation (engines emit winnerId but winnerName may be null) ─
   const gameEndedWinner = (() => {
     if (!state.gameEnded) return null;
@@ -247,8 +272,24 @@ export default function GameRoomClient({
         sessionId={sessionId}
       />
 
-      {/* Half indicator — only shows once game is live */}
-      {gs && (
+      {/* Lost connection mid-game — it reconnects on its own */}
+      {!state.isConnected && (gs || status === 'IN_PROGRESS') && (
+        <div className="flex items-center justify-center gap-2 bg-yellow-900/40 border-b border-yellow-700/40 py-1.5 text-xs text-yellow-300 shrink-0">
+          <span className="animate-spin inline-block">⟳</span>
+          <span>Connecting to game server…</span>
+        </div>
+      )}
+
+      {/* Practice round banner */}
+      {gs?.practice && (
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-x-2 py-1.5 px-3 bg-amber-900/50 border-b border-amber-600/40 text-center shrink-0">
+          <span className="text-xs font-black uppercase tracking-wider text-amber-300">🎯 Practice Round</span>
+          <span className="text-xs text-amber-200/80">Scores don&apos;t count. The main game starts right after.</span>
+        </div>
+      )}
+
+      {/* Half indicator — only shows once the real game is live */}
+      {gs && !gs.practice && (
         <div className="flex justify-center items-center py-1 bg-gray-900/60 border-b border-gray-800/50 shrink-0">
           <span className={`text-xs font-bold px-3 py-0.5 rounded-full ${
             state.currentHalf === 2
@@ -397,6 +438,36 @@ export default function GameRoomClient({
                 Skip Break — Start 2nd Round Now
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Practice over — countdown to the main game */}
+      {state.mainStartsIn !== null && (
+        <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center">
+          <div className="bg-gray-900 border border-gray-700 rounded-2xl p-10 text-center max-w-sm w-full mx-4 shadow-2xl">
+            <div className="text-5xl mb-3">🎯</div>
+            <h2 className="text-3xl font-black mb-1 text-white uppercase tracking-wider">Practice Over</h2>
+            <p className="text-gray-400 text-sm mb-5">
+              Scores are reset to 0&ndash;0. The main game counts &mdash; get ready!
+            </p>
+
+            <div className="flex justify-center items-center gap-3 my-4 py-4 border-y border-gray-800 text-sm font-bold">
+              <span style={{ color: teamAColor }}>{teamAName}</span>
+              <span className="text-gray-600">vs</span>
+              <span style={{ color: teamBColor }}>{teamBName}</span>
+            </div>
+
+            <div className="mt-5">
+              <p className="text-gray-500 text-xs uppercase tracking-wider mb-1">Main game starts in</p>
+              {mainCountdown > 0 ? (
+                <p className={`text-6xl font-black font-mono ${mainCountdown <= 3 ? 'text-red-400 animate-pulse' : 'text-white'}`}>
+                  {mainCountdown}
+                </p>
+              ) : (
+                <p className="text-2xl font-black text-green-400 animate-pulse">Starting…</p>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -603,7 +674,7 @@ export default function GameRoomClient({
             />
           )}
 
-          {isAdmin && gs && (
+          {isAdmin && gs && !gs.practice && (
             <button
               onClick={adminEnd}
               className="mt-6 text-red-500 hover:text-red-400 text-sm underline"

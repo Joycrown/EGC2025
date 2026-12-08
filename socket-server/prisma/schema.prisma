@@ -46,6 +46,8 @@ model ConferenceEdition {
   startDate     DateTime
   endDate       DateTime
   isActive      Boolean                  @default(false)
+  /// QR check-in switch: "day1" | "day2" | "day3" while that day is open, null = closed
+  checkinOpenDay String?
   createdAt     DateTime                 @default(now())
   updatedAt     DateTime                 @updatedAt
   attendance    Attendance[]
@@ -76,9 +78,13 @@ model Attendance {
   userId      String
   editionId   String?
   createdAt   DateTime           @default(now())
-  day1        Boolean            @default(false) @map("day_11_july")
-  day2        Boolean            @default(false) @map("day_12_july")
-  day3        Boolean            @default(false) @map("day_13_july")
+  day1        Boolean            @default(false)
+  day2        Boolean            @default(false)
+  day3        Boolean            @default(false)
+  /// When the person was first marked present that day (null for records made before Dec 2026)
+  day1At      DateTime?
+  day2At      DateTime?
+  day3At      DateTime?
   updatedAt   DateTime           @updatedAt
   userEmail   String?
   edition     ConferenceEdition? @relation(fields: [editionId], references: [id])

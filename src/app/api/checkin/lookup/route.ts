@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db/prismaClient';
-import { verifyCheckinToken } from '@/lib/qr/token';
-import { getActiveEdition } from '@/lib/editions/activeEdition';
+import { checkCheckinToken } from '@/lib/checkin/gate';
+import { maskPhone, maskEmail } from '@/lib/registration/quickRegister';
 
 export async function POST(request: NextRequest) {
   try {
@@ -11,18 +11,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Please enter a phone number, email or name' }, { status: 400 });
     }
 
-    // Validate the QR token is still live
-    const tokenResult = verifyCheckinToken(token);
-    if (!tokenResult.valid) {
-      return NextResponse.json({ error: tokenResult.error }, { status: 400 });
+    // The QR must be genuine and check-in open for its day
+    const gate = await checkCheckinToken(token);
+    if (!gate.ok) {
+      return NextResponse.json({ error: gate.error }, { status: 400 });
     }
 
     const term = search.trim();
 
-    // "Already checked in" must only look at this year's attendance — a 2025
+    // "Already checked in" only looks at this year's attendance — a 2025
     // record for the same day doesn't count.
-    const activeEdition = await getActiveEdition();
-
     const users = await prisma.user.findMany({
       where: {
         OR: [
@@ -38,7 +36,7 @@ export async function POST(request: NextRequest) {
         email: true,
         role: true,
         attendances: {
-          where: { editionId: activeEdition?.id ?? '__no_active_edition__' },
+          where: { editionId: gate.editionId },
           select: { day1: true, day2: true, day3: true, editionId: true },
           take: 1,
         },
@@ -56,16 +54,11 @@ export async function POST(request: NextRequest) {
       fullName: u.fullName,
       role: u.role,
       isChild: u.role === 'CHILD',
-      // Show partial phone for identification
-      phoneHint: u.phoneNumber ? `***${u.phoneNumber.slice(-4)}` : null,
-      emailHint: u.email ? `${u.email[0]}***@${u.email.split('@')[1] ?? ''}` : null,
+      // Show partial phone/email for identification
+      phoneHint: maskPhone(u.phoneNumber),
+      emailHint: maskEmail(u.email),
       // Whether they're already checked in for this day
-      alreadyCheckedIn: (() => {
-        const att = u.attendances[0];
-        if (!att) return false;
-        const day = tokenResult.token!.day;
-        return att[day] === true;
-      })(),
+      alreadyCheckedIn: u.attendances[0]?.[gate.day] === true,
     }));
 
     return NextResponse.json({ users: safe, notFound: false });

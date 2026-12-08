@@ -6,6 +6,7 @@ import { Role } from '@prisma/client';
 import { getActiveEdition } from '@/lib/editions/activeEdition';
 import { DAY_DATES, type CheckinDay } from '@/lib/qr/token';
 import { generateEgcUserId } from '@/lib/auth/userService';
+import { markPresent } from '@/lib/attendance/markPresent';
 
 const registerSchema = z.object({
   firstName:    z.string().min(1, 'First name is required'),
@@ -81,13 +82,7 @@ export async function POST(req: NextRequest) {
 
     // Mark attendance for active edition
     if (activeEdition && dayToMark) {
-      await prisma.attendance.create({
-        data: {
-          userId: newUser.id,
-          editionId: activeEdition.id,
-          [dayToMark]: true,
-        },
-      });
+      await markPresent(newUser.id, activeEdition.id, dayToMark);
     }
 
     // Create conference registration

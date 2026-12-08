@@ -3,12 +3,19 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useSearchParams } from 'next/navigation';
 import Image from 'next/image';
+import QuickRegisterForm, { EMPTY_QUICK_REGISTER, type QuickRegisterValues } from '@/components/registration/QuickRegisterForm';
 
 // ── Types ─────────────────────────────────────────────────────────
-type Screen = 'loading' | 'invalid' | 'landing' | 'returning' | 'new' | 'success';
+type Screen = 'loading' | 'invalid' | 'landing' | 'returning' | 'new' | 'found' | 'success';
 
 interface DayInfo { day: string; dayLabel: string; date: string; }
-interface UserCard { id: string; fullName: string; role: string; isChild: boolean; phoneHint: string | null; emailHint: string | null; alreadyCheckedIn: boolean; }
+interface UserCard {
+  id: string; fullName: string; role: string;
+  phoneHint: string | null; emailHint: string | null;
+  alreadyCheckedIn: boolean;
+  /** Set when the "I'm new" form matched an existing account */
+  matchedOn?: 'phone' | 'email' | 'name';
+}
 
 // ── Confetti piece (module-level — stable reference) ──────────────
 const CONFETTI_COLORS = ['#f59e0b', '#ef4444', '#10b981', '#3b82f6', '#8b5cf6', '#f97316'];
@@ -57,6 +64,38 @@ function PageWrap({ dayInfo, children }: { dayInfo: DayInfo | null; children: Re
   );
 }
 
+// ── One account: name, role, partial contact, and a check-in button ─
+function AccountCard({ user, onConfirm, confirming, confirmLabel }: {
+  user: UserCard; onConfirm: () => void; confirming: boolean; confirmLabel: string;
+}) {
+  return (
+    <div className="bg-gray-800 border border-gray-700 rounded-2xl p-4 transition-all hover:border-yellow-400/50">
+      <div className="flex items-center gap-4">
+        <div className="w-12 h-12 rounded-full bg-gradient-to-br from-yellow-500 to-amber-600 flex items-center justify-center text-black font-black text-lg shrink-0">
+          {user.fullName.charAt(0).toUpperCase()}
+        </div>
+        <div className="flex-1 min-w-0">
+          <p className="font-bold text-white truncate">{user.fullName}</p>
+          <p className="text-white/40 text-xs mt-0.5">{ROLE_LABELS[user.role] ?? user.role}</p>
+          {(user.phoneHint || user.emailHint) && (
+            <p className="text-white/30 text-xs mt-0.5">{user.phoneHint ?? user.emailHint}</p>
+          )}
+        </div>
+        {user.alreadyCheckedIn ? (
+          <span className="text-green-400 text-xs font-bold bg-green-900/30 border border-green-700/40 px-2 py-1 rounded-full shrink-0">
+            ✓ Checked in
+          </span>
+        ) : (
+          <button onClick={onConfirm} disabled={confirming}
+            className="shrink-0 bg-yellow-500 hover:bg-yellow-400 disabled:opacity-40 text-black font-bold px-4 py-2 rounded-xl text-sm transition-all">
+            {confirming ? '…' : confirmLabel}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────
 export default function CheckinPageInner() {
   const params = useSearchParams();
@@ -65,6 +104,7 @@ export default function CheckinPageInner() {
   const [screen, setScreen] = useState<Screen>('loading');
   const [dayInfo, setDayInfo] = useState<DayInfo | null>(null);
   const [invalidMsg, setInvalidMsg] = useState('');
+  const [checkinClosed, setCheckinClosed] = useState(false); // QR is fine, but the admin hasn't opened its day
 
   // Returning flow
   const [searchTerm, setSearchTerm] = useState('');
@@ -72,17 +112,21 @@ export default function CheckinPageInner() {
   const [searchError, setSearchError] = useState('');
   const [results, setResults] = useState<UserCard[]>([]);
   const [confirming, setConfirming] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
 
   // New attendee form
-  const [form, setForm] = useState({ firstName: '', lastName: '', phone: '', email: '', gender: '', address: '', attendeeType: 'MEMBER' });
+  const [form, setForm] = useState<QuickRegisterValues>(EMPTY_QUICK_REGISTER);
   const [formLoading, setFormLoading] = useState(false);
   const [formError, setFormError] = useState('');
+
+  // "I'm new" matched an existing account
+  const [found, setFound] = useState<UserCard[]>([]);
+  const foundByNameOnly = found.length > 0 && found.every(u => u.matchedOn === 'name');
 
   // Success
   const [successName, setSuccessName] = useState('');
   const [successRole, setSuccessRole] = useState('');
-
-  const isChild = form.attendeeType === 'CHILD';
+  const dayName = dayInfo?.dayLabel.split(' — ')[0] ?? 'today';
 
   // ── Verify token on mount ────────────────────────────────────────
   useEffect(() => {
@@ -91,7 +135,7 @@ export default function CheckinPageInner() {
       .then(r => r.json())
       .then(d => {
         if (d.valid) { setDayInfo(d); setScreen('landing'); }
-        else { setInvalidMsg(d.error ?? 'Invalid QR code'); setScreen('invalid'); }
+        else { setInvalidMsg(d.error ?? 'Invalid QR code'); setCheckinClosed(d.reason === 'closed'); setScreen('invalid'); }
       })
       .catch(() => { setInvalidMsg('Could not verify QR code. Please try again.'); setScreen('invalid'); });
   }, [token]);
@@ -113,32 +157,29 @@ export default function CheckinPageInner() {
 
   // ── Confirm check-in ─────────────────────────────────────────────
   const handleConfirm = useCallback(async (userId: string, name: string, role: string) => {
-    setConfirming(true);
+    setConfirming(true); setConfirmError('');
     const res = await fetch('/api/checkin/confirm', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId, token }),
     });
     const d = await res.json();
     setConfirming(false);
-    if (!res.ok) { setSearchError(d.error ?? 'Could not mark attendance'); return; }
+    if (!res.ok) { setConfirmError(d.error ?? 'Could not mark attendance'); return; }
     setSuccessName(name); setSuccessRole(role); setScreen('success');
   }, [token]);
 
   // ── Quick register ────────────────────────────────────────────────
-  const handleRegister = useCallback(async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormLoading(true); setFormError('');
+  // registerAnyway: the form matched a child by name and the parent said it's a different child
+  const handleRegister = useCallback(async (registerAnyway = false) => {
+    setFormLoading(true); setFormError(''); setConfirmError('');
     const res = await fetch('/api/checkin/register', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...form, token }),
+      body: JSON.stringify({ ...form, token, registerAnyway }),
     });
     const d = await res.json();
     setFormLoading(false);
-    if (!res.ok) {
-      if (d.duplicate) setFormError(d.error + ' Use the "Already registered" option.');
-      else setFormError(d.error ?? 'Registration failed');
-      return;
-    }
+    if (!res.ok) { setFormError(d.error ?? 'Registration failed'); setScreen('new'); return; }
+    if (d.found) { setFound(d.users); setScreen('found'); return; }
     setSuccessName(d.fullName); setSuccessRole(d.role); setScreen('success');
   }, [form, token]);
 
@@ -155,11 +196,19 @@ export default function CheckinPageInner() {
   // ── INVALID ───────────────────────────────────────────────────────
   if (screen === 'invalid') return (
     <PageWrap dayInfo={dayInfo}>
-      <div className="text-center py-10 px-6 bg-red-950/30 border border-red-800/40 rounded-2xl">
-        <div className="text-5xl mb-4">⚠️</div>
-        <h2 className="text-lg font-bold text-red-300 mb-2">Invalid QR Code</h2>
-        <p className="text-red-400/80 text-sm leading-relaxed">{invalidMsg}</p>
-      </div>
+      {checkinClosed ? (
+        <div className="text-center py-10 px-6 bg-gray-800/60 border border-gray-700 rounded-2xl">
+          <div className="text-5xl mb-4">🔒</div>
+          <h2 className="text-lg font-bold text-white mb-2">Check-in closed</h2>
+          <p className="text-white/60 text-sm leading-relaxed">{invalidMsg}</p>
+        </div>
+      ) : (
+        <div className="text-center py-10 px-6 bg-red-950/30 border border-red-800/40 rounded-2xl">
+          <div className="text-5xl mb-4">⚠️</div>
+          <h2 className="text-lg font-bold text-red-300 mb-2">Invalid QR Code</h2>
+          <p className="text-red-400/80 text-sm leading-relaxed">{invalidMsg}</p>
+        </div>
+      )}
     </PageWrap>
   );
 
@@ -198,7 +247,7 @@ export default function CheckinPageInner() {
   // ── RETURNING ─────────────────────────────────────────────────────
   if (screen === 'returning') return (
     <PageWrap dayInfo={dayInfo}>
-      <button onClick={() => { setScreen('landing'); setResults([]); setSearchTerm(''); setSearchError(''); }}
+      <button onClick={() => { setScreen('landing'); setResults([]); setSearchTerm(''); setSearchError(''); setConfirmError(''); }}
         className="flex items-center gap-1.5 text-white/40 hover:text-white/70 text-sm mb-6 transition-colors">
         ← Back
       </button>
@@ -232,31 +281,10 @@ export default function CheckinPageInner() {
         <div className="space-y-3">
           <p className="text-white/40 text-xs uppercase tracking-wider">Is that you?</p>
           {results.map(u => (
-            <div key={u.id} className="bg-gray-800 border border-gray-700 rounded-2xl p-4 transition-all hover:border-yellow-400/50">
-              <div className="flex items-center gap-4">
-                <div className="w-12 h-12 rounded-full bg-gradient-to-br from-yellow-500 to-amber-600 flex items-center justify-center text-black font-black text-lg shrink-0">
-                  {u.fullName.charAt(0).toUpperCase()}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="font-bold text-white truncate">{u.fullName}</p>
-                  <p className="text-white/40 text-xs mt-0.5">{ROLE_LABELS[u.role] ?? u.role}</p>
-                  {(u.phoneHint || u.emailHint) && (
-                    <p className="text-white/30 text-xs mt-0.5">{u.phoneHint ?? u.emailHint}</p>
-                  )}
-                </div>
-                {u.alreadyCheckedIn ? (
-                  <span className="text-green-400 text-xs font-bold bg-green-900/30 border border-green-700/40 px-2 py-1 rounded-full shrink-0">
-                    ✓ Checked in
-                  </span>
-                ) : (
-                  <button onClick={() => handleConfirm(u.id, u.fullName, u.role)} disabled={confirming}
-                    className="shrink-0 bg-yellow-500 hover:bg-yellow-400 disabled:opacity-40 text-black font-bold px-4 py-2 rounded-xl text-sm transition-all">
-                    {confirming ? '…' : 'Yes, check me in'}
-                  </button>
-                )}
-              </div>
-            </div>
+            <AccountCard key={u.id} user={u} confirming={confirming} confirmLabel="Yes, check me in"
+              onConfirm={() => handleConfirm(u.id, u.fullName, u.role)} />
           ))}
+          {confirmError && <p className="text-red-400 text-sm">{confirmError}</p>}
           <p className="text-white/25 text-xs text-center pt-1">Not you? Try a different phone number or email.</p>
         </div>
       )}
@@ -274,101 +302,64 @@ export default function CheckinPageInner() {
       <h2 className="text-xl font-black text-white mb-1">Quick Registration</h2>
       <p className="text-white/40 text-sm mb-6">Fill in your details to register and check in for today</p>
 
-      <form onSubmit={handleRegister} className="space-y-4">
+      <QuickRegisterForm
+        variant="dark"
+        values={form}
+        onChange={setForm}
+        onSubmit={() => handleRegister()}
+        loading={formLoading}
+        error={formError}
+        submitLabel="Register & Check In →"
+        loadingLabel="Registering…"
+      />
+    </PageWrap>
+  );
 
-        {/* Name */}
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs text-white/50 mb-1.5 font-medium">First name <span className="text-red-400">*</span></label>
-            <input type="text" required value={form.firstName}
-              onChange={e => setForm(f => ({ ...f, firstName: e.target.value }))}
-              className="w-full bg-gray-800 border border-gray-600 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-yellow-400 focus:ring-2 focus:ring-yellow-400/20 transition-all" />
-          </div>
-          <div>
-            <label className="block text-xs text-white/50 mb-1.5 font-medium">Last name <span className="text-red-400">*</span></label>
-            <input type="text" required value={form.lastName}
-              onChange={e => setForm(f => ({ ...f, lastName: e.target.value }))}
-              className="w-full bg-gray-800 border border-gray-600 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-yellow-400 focus:ring-2 focus:ring-yellow-400/20 transition-all" />
-          </div>
-        </div>
+  // ── FOUND AN EXISTING ACCOUNT ─────────────────────────────────────
+  if (screen === 'found') return (
+    <PageWrap dayInfo={dayInfo}>
+      <div className="text-center mb-6">
+        <div className="text-4xl mb-3">👋</div>
+        <h2 className="text-xl font-black text-white mb-1">
+          {foundByNameOnly ? 'Is this your child?' : 'We found your account'}
+        </h2>
+        <p className="text-white/50 text-sm">
+          {foundByNameOnly
+            ? 'A child with this name is already registered.'
+            : 'You’re already registered with this phone number or email.'}
+          {' '}Confirm it&apos;s {foundByNameOnly ? 'them' : 'you'} to check in for {dayName}.
+        </p>
+      </div>
 
-        {/* Attendee type */}
-        <div>
-          <label className="block text-xs text-white/50 mb-1.5 font-medium">Attendee type <span className="text-red-400">*</span></label>
-          <div className="grid grid-cols-2 gap-2">
-            {[['MEMBER','Member (Adult)'],['GUEST','Guest'],['MINISTER','Invited Minister'],['CHILD','Member (Children)']].map(([val, label]) => (
-              <button key={val} type="button"
-                onClick={() => setForm(f => ({ ...f, attendeeType: val }))}
-                className={`py-2.5 rounded-xl border text-sm font-semibold transition-all ${form.attendeeType === val ? 'border-yellow-400/70 bg-yellow-500/20 text-yellow-300' : 'border-gray-600 bg-gray-800 text-gray-400 hover:border-gray-500 hover:text-white'}`}>
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
+      <div className="space-y-3">
+        {found.map(u => (
+          <AccountCard key={u.id} user={u} confirming={confirming}
+            confirmLabel={foundByNameOnly ? 'Yes, check in' : 'Yes, that’s me'}
+            onConfirm={() => handleConfirm(u.id, u.fullName, u.role)} />
+        ))}
+      </div>
 
-        {/* Child notice */}
-        {isChild && (
-          <div className="bg-blue-950/60 border border-blue-700/40 rounded-xl px-4 py-3 text-sm text-blue-300">
-            📌 Phone and email are not required for children.
-          </div>
+      {found.some(u => u.alreadyCheckedIn) && (
+        <p className="text-green-400/80 text-sm text-center mt-4">✓ Already checked in for {dayName} — you&apos;re all set.</p>
+      )}
+      {confirmError && <p className="text-red-400 text-sm text-center mt-4">{confirmError}</p>}
+
+      <div className="mt-6 text-center">
+        {foundByNameOnly ? (
+          <button onClick={() => handleRegister(true)} disabled={formLoading}
+            className="text-sm text-white/60 hover:text-white underline underline-offset-4 disabled:opacity-40">
+            {formLoading ? 'Registering…' : 'No, this is a different child — register them'}
+          </button>
+        ) : (
+          <button onClick={() => {
+              setFormError('That phone number or email is already registered to someone else. Use a different one, or ask at the registration desk.');
+              setConfirmError(''); setScreen('new');
+            }}
+            className="text-sm text-white/60 hover:text-white underline underline-offset-4">
+            That&apos;s not me
+          </button>
         )}
-
-        {/* Phone */}
-        {!isChild && (
-          <div>
-            <label className="block text-xs text-white/50 mb-1.5 font-medium">Phone number <span className="text-red-400">*</span></label>
-            <input type="tel" value={form.phone}
-              onChange={e => setForm(f => ({ ...f, phone: e.target.value }))}
-              placeholder="+234 xxx xxx xxxx"
-              className="w-full bg-gray-800 border border-gray-600 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-yellow-400 focus:ring-2 focus:ring-yellow-400/20 transition-all placeholder-gray-500" />
-          </div>
-        )}
-
-        {/* Email */}
-        {!isChild && (
-          <div>
-            <label className="block text-xs text-white/50 mb-1.5 font-medium">Email <span className="text-white/30 font-normal">(optional)</span></label>
-            <input type="email" value={form.email}
-              onChange={e => setForm(f => ({ ...f, email: e.target.value }))}
-              className="w-full bg-gray-800 border border-gray-600 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-yellow-400 focus:ring-2 focus:ring-yellow-400/20 transition-all" />
-          </div>
-        )}
-
-        {/* Gender */}
-        <div>
-          <label className="block text-xs text-white/50 mb-1.5 font-medium">Gender <span className="text-red-400">*</span></label>
-          <div className="flex gap-3">
-            {['Male', 'Female'].map(g => (
-              <button key={g} type="button"
-                onClick={() => setForm(f => ({ ...f, gender: g }))}
-                className={`flex-1 py-2.5 rounded-xl border text-sm font-semibold transition-all ${form.gender === g ? 'border-yellow-400/70 bg-yellow-500/20 text-yellow-300' : 'border-white/12 bg-white/5 text-white/60 hover:border-white/25'}`}>
-                {g}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Address */}
-        <div>
-          <label className="block text-xs text-white/50 mb-1.5 font-medium">Address <span className="text-white/30 font-normal">(optional)</span></label>
-          <input type="text" value={form.address}
-            onChange={e => setForm(f => ({ ...f, address: e.target.value }))}
-            placeholder="Your church or location"
-            className="w-full bg-gray-800 border border-gray-600 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-yellow-400 focus:ring-2 focus:ring-yellow-400/20 transition-all placeholder-gray-500" />
-        </div>
-
-        {formError && (
-          <div className="bg-red-950/40 border border-red-800/40 rounded-xl px-4 py-3">
-            <p className="text-red-400 text-sm">{formError}</p>
-          </div>
-        )}
-
-        <button type="submit" disabled={formLoading}
-          className="w-full py-4 rounded-2xl font-black text-base transition-all disabled:opacity-50"
-          style={{ background: 'linear-gradient(135deg, #f59e0b, #d97706)', color: '#000', boxShadow: '0 8px 24px rgba(245,158,11,0.35)' }}>
-          {formLoading ? 'Registering…' : 'Register & Check In →'}
-        </button>
-      </form>
+      </div>
     </PageWrap>
   );
 
